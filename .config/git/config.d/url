@@ -1,0 +1,22 @@
+# vim: filetype=gitconfig
+
+# Transparently use https + credential helpers for repos originally cloned via SSH.
+# Applies to both fetch and push (insteadOf covers push; no pushInsteadOf needed).
+#
+# How to check the rewrite:
+#   git config --get-regexp '^url'          # show active insteadOf rules
+#   git ls-remote --get-url origin          # print the URL git will actually use
+#   GIT_TRACE=1 git ls-remote origin        # confirm traffic goes over https
+# Note: `git remote -v` still shows the stored ssh URL, not the rewritten one.
+
+[url "https://github.com/"]
+    insteadOf = git+ssh://git@github.com/
+    insteadOf = git://github.com/
+    insteadOf = git@github.com:
+    insteadOf = ssh://git@github.com/
+
+[url "https://gitlab.com/"]
+    insteadOf = git+ssh://git@gitlab.com/
+    insteadOf = git://gitlab.com/
+    insteadOf = git@gitlab.com:
+    insteadOf = ssh://git@gitlab.com/
