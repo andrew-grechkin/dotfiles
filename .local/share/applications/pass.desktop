@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Pass
+Comment=Password manager
+Exec=pass
+Icon=dialog-password
+Terminal=true
+Categories=Utility;
+Keywords=password;security;
