@@ -1,0 +1,867 @@
+#!/usr/bin/env -S just --one --justfile
+
+set export
+set no-cd
+
+alias start := up
+
+export config_dir := ```echo "${XDG_CONFIG_HOME:-$HOME/.config}/kubectl"```
+export config_file := config_dir / 'k3d.yaml'
+export this := justfile()
+export K3D_FIX_MOUNTS := '1' # workaround for volume ownership issues with rootless podman
+export KUBECONFIG := config_file # k3d owns its own kubeconfig file; never read or write the ambient KUBECONFIG
+
+[private]
+@default:
+    "$this" --list
+
+# create or resume a local kubernetes cluster
+[group('lifecycle')]
+up agents='0':
+    #!/usr/bin/env -S bash -Eeuo pipefail
+    # NOTE: create the cluster (with traefik and servicelb) and its kubeconfig, or resume an existing cluster without
+    # destroying its state. `agents` only applies when creating a cluster; 0 means single node. nothing here reads or
+    # writes the ambient KUBECONFIG.
+
+    trap 'rm -f -- "${_cleanup[@]}"' EXIT
+
+    # if cluster exists, resume it instead of destroying its state
+    if k3d cluster list local-k8s >/dev/null 2>&1; then
+        if [[ "$agents" -gt 0 ]]; then
+            echo "note: 'agents' only applies when creating a cluster; run 'kube down' to change it" >&2
+        fi
+
+        running=$(k3d cluster list local-k8s -o json | jq '.[0].serversRunning')
+        if [[ "$running" -gt 0 ]]; then
+            echo "Cluster 'local-k8s' is already running"
+        else
+            echo "Cluster 'local-k8s' exists but is not running. Starting..."
+            k3d cluster start local-k8s
+        fi
+
+        # keep the existing kubeconfig (it preserves the current namespace); regenerate only if it is missing
+        if [[ ! -f "$config_dir/k3d.yaml" ]]; then
+            mkdir -p -- "$config_dir"
+            tmp=$(mktemp "$config_dir/k3d.yaml.XXXXXX")
+            _cleanup+=("$tmp")
+            k3d kubeconfig get local-k8s > "$tmp" && mv -- "$tmp" "$config_file"
+        fi
+        exec "$this" _wait
+    fi
+
+    # create registry if it doesn't exist
+    if ! k3d registry list k3d-local-registry >/dev/null 2>&1; then
+        k3d registry create local-registry --port 5000 --default-network podman
+    fi
+
+    # create cluster with registry and the standard servicelb/traefik setup.
+    # Host ports 8080/8443 are used because rootless podman cannot bind 80/443.
+    args=(
+        --registry-use "k3d-local-registry:5000"
+        --port "8080:80@loadbalancer"
+        --port "8443:443@loadbalancer"
+        --k3s-arg "--kubelet-arg=feature-gates=KubeletInUserNamespace=true@server:0"
+        --timeout 300s
+    )
+    if [[ "$agents" -gt 0 ]]; then
+        args+=(--agents "$agents")
+        for ((i = 0; i < agents; i++)); do
+            args+=(--k3s-arg "--kubelet-arg=feature-gates=KubeletInUserNamespace=true@agent:$i")
+        done
+    fi
+    k3d cluster create local-k8s "${args[@]}"
+
+    mkdir -p -- "$config_dir"
+    tmp=$(mktemp "$config_dir/k3d.yaml.XXXXXX")
+    _cleanup+=("$tmp")
+    k3d kubeconfig get local-k8s > "$tmp" && mv -- "$tmp" "$config_file"
+    exec "$this" _wait
+
+# wait for the node and (best-effort) for metrics-server to be ready
+[private]
+_wait:
+    #!/usr/bin/env -S bash -Eeuo pipefail
+    # NOTE: block until the node is Ready and metrics-server can serve `kubectl top`.
+
+    kubectl wait --for=condition=Ready node --all --timeout=120s
+
+    # metrics-server needs ~60s before `kubectl top` works
+    for _ in {1..45}; do
+        if kubectl -n kube-system rollout status deployment/metrics-server --timeout=5s >/dev/null 2>&1; then
+            exit 0
+        fi
+        sleep 2
+    done
+    echo "warning: metrics-server not ready yet; 'kubectl top' may need a moment" >&2
+
+# fail fast when the local cluster is not running
+[private, no-exit-message]
+_ensure-cluster-is-ready:
+    #!/usr/bin/env -S bash -Eeuo pipefail
+    # NOTE: recipes that talk to the API server depend on this so they fail with a clear, actionable message instead of
+    # a vague kubectl error
+
+    if ! k3d cluster list local-k8s -o json 2>/dev/null | jq -e '.[0].serversRunning > 0' >/dev/null; then
+        echo "{{ style('error') }}error: cluster 'local-k8s' is not running.{{ NORMAL }}" >&2
+        echo "Start it with: kube up" >&2
+        exit 1
+    fi
+
+    if [[ ! -f "$KUBECONFIG" ]]; then
+        echo "{{ style('error') }}error: kubeconfig '$KUBECONFIG' is missing.{{ NORMAL }}" >&2
+        echo "Regenerate it with: kube up" >&2
+        exit 1
+    fi
+
+    if ! kubectl get --raw /readyz --request-timeout=5s >/dev/null 2>&1; then
+        echo "{{ style('error') }}error: cluster 'local-k8s' is running but its API server is not ready.{{ NORMAL }}" >&2
+        echo "Wait a moment and retry, or restart it with: kube down && kube up" >&2
+        exit 1
+    fi
+
+# stop the cluster without destroying its state
+[group('lifecycle')]
+@stop:
+    # NOTE: stop the k3d containers; data and kubeconfig are kept for the next `up`
+    k3d cluster stop local-k8s
+
+# delete the local kubernetes cluster, keeping the image registry
+[group('lifecycle')]
+@down:
+    # NOTE: delete the cluster and its kubeconfig, but keep the local image registry
+    k3d cluster delete local-k8s 2>/dev/null || true
+    rm -f "$config_dir/k3d.yaml"
+
+# delete the local kubernetes cluster and the image registry
+[group('lifecycle')]
+@clean: down
+    # NOTE: same as `down`, plus remove the registry so the next `up` starts clean
+    k3d registry delete k3d-local-registry 2>/dev/null || true
+
+# show cluster and node status
+[group('lifecycle')]
+@status:
+    # NOTE: show the k3d cluster state and the kubernetes nodes behind it
+    k3d cluster list
+    kubectl get nodes -o wide
+
+# list recent events across all namespaces
+[group('debug')]
+@events: _ensure-cluster-is-ready
+    # NOTE: events are the first place to look when something is pending or failing
+    kubectl get events -A --sort-by=.lastTimestamp
+
+# show CPU and memory usage for nodes and pods
+[group('debug')]
+@top: _ensure-cluster-is-ready
+    # NOTE: metrics come from metrics-server, so this needs a moment after `up`
+    kubectl top nodes
+    kubectl top pods -A --sort-by=cpu
+
+# explain why a deployment is unhealthy
+[group('debug')]
+why app='demo' ns='lab': _ensure-cluster-is-ready
+    #!/usr/bin/env -S bash -Eeuo pipefail
+    # NOTE: combine describe, pod state, events and previous logs in one pass
+
+    echo "===== deployment/$app ====="
+    kubectl -n "$ns" describe deployment "$app" || true
+    echo
+    echo "===== pods ====="
+    kubectl -n "$ns" get pods -l "app=$app" -o wide || true
+    echo
+    echo "===== recent events ====="
+    kubectl -n "$ns" get events --sort-by=.lastTimestamp | tail -n 20 || true
+    echo
+    echo "===== previous container logs ====="
+    while IFS= read -r pod; do
+        echo "--- $pod ---"
+        kubectl -n "$ns" logs "$pod" --previous --tail=50 || true
+    done < <(kubectl -n "$ns" get pods -l "app=$app" -o name 2>/dev/null)
+
+# open a shell inside a deployment's container
+[group('debug')]
+sh app='demo' container='' ns='lab': _ensure-cluster-is-ready
+    #!/usr/bin/env -S bash -Eeuo pipefail
+    # NOTE: exec into the running container; assumes the image has a shell
+
+    args=(-n "$ns" exec -it "deployment/$app")
+    if [[ -n "$container" ]]; then
+        args+=(-c "$container")
+    fi
+    exec kubectl "${args[@]}" -- sh
+
+# tail logs for a deployment (optionally a single container or previous run)
+[group('debug')]
+logs app='nginx' container='' previous='': _ensure-cluster-is-ready
+    #!/usr/bin/env -S bash -Eeuo pipefail
+    # NOTE: uses the current namespace; run `kube ns lab` to log lab workloads.
+    # set `previous` to any value to read the logs of a crashed container.
+
+    args=(logs -f)
+    if [[ -n "$previous" ]]; then
+        args+=(--previous)
+    fi
+
+    if [[ -n "$container" ]]; then
+        exec kubectl "${args[@]}" "deployment/$app" -c "$container"
+    fi
+    exec kubectl "${args[@]}" "deployment/$app" --all-containers
+
+# list everything in the current context
+[group('debug')]
+@show: _ensure-cluster-is-ready
+    # NOTE: a quick inventory of every object type in every namespace
+    kubectl get all -A
+
+# show my permissions
+[group('debug')]
+@perms: _ensure-cluster-is-ready
+    # NOTE: check whether the current kubeconfig user is cluster-admin
+    kubectl auth can-i '*' '*' --all-namespaces || true
+    kubectl config view -o jsonpath='{.contexts[?(@.name=="'"$(kubectl config current-context)"'")].context.user}' && echo
+
+# launch k9s dashboard
+[group('debug')]
+@dash: _ensure-cluster-is-ready
+    # NOTE: k9s is a terminal UI for navigating the same cluster interactively
+    {{ require('k9s') }}
+
+# deploy a prod-shaped demo app with probes, limits and an ingress
+[group('lab')]
+demo: _ensure-cluster-is-ready
+    #!/usr/bin/env -S bash -Eeuo pipefail
+    # NOTE: a good app has readiness/liveness probes, resource requests and limits, a Service and an Ingress; this is
+    # the baseline for the other recipes
+
+    kubectl apply -f - <<'DEMO'
+    apiVersion: v1
+    kind: Namespace
+    metadata:
+      name: lab
+    ---
+    apiVersion: apps/v1
+    kind: Deployment
+    metadata:
+      name: demo
+      namespace: lab
+    spec:
+      replicas: 2
+      selector:
+        matchLabels:
+          app: demo
+      template:
+        metadata:
+          labels:
+            app: demo
+        spec:
+          containers:
+            - name: whoami
+              image: traefik/whoami
+              ports:
+                - containerPort: 80
+              resources:
+                requests:
+                  cpu: 50m
+                  memory: 32Mi
+                limits:
+                  cpu: 200m
+                  memory: 64Mi
+              readinessProbe:
+                httpGet:
+                  path: /
+                  port: 80
+                initialDelaySeconds: 1
+                periodSeconds: 5
+              livenessProbe:
+                httpGet:
+                  path: /
+                  port: 80
+                initialDelaySeconds: 5
+                periodSeconds: 10
+    ---
+    apiVersion: v1
+    kind: Service
+    metadata:
+      name: demo
+      namespace: lab
+    spec:
+      selector:
+        app: demo
+      ports:
+        - port: 80
+          targetPort: 80
+    ---
+    apiVersion: networking.k8s.io/v1
+    kind: Ingress
+    metadata:
+      name: demo
+      namespace: lab
+    spec:
+      rules:
+        - host: demo.localhost
+          http:
+            paths:
+              - path: /
+                pathType: Prefix
+                backend:
+                  service:
+                    name: demo
+                    port:
+                      number: 80
+    DEMO
+
+    kubectl -n lab rollout status deployment/demo --timeout=120s
+    echo
+    echo "Open http://demo.localhost:8080"
+    echo "or:   curl -H 'Host: demo.localhost' http://localhost:8080"
+
+# deploy a test nginx application with a sidecar
+[group('lab')]
+test port='8888': _ensure-cluster-is-ready
+    #!/usr/bin/env -S bash -Eeuo pipefail
+    # NOTE: a minimal two-container deployment for experimenting with logs and exec
+
+    kubectl delete service nginx --ignore-not-found
+
+    kubectl apply -f - << 'EO_MANIFEST'
+    apiVersion: apps/v1
+    kind: Deployment
+    metadata:
+      name: nginx
+    spec:
+      replicas: 1
+      selector:
+        matchLabels:
+          app: nginx
+      template:
+        metadata:
+          labels:
+            app: nginx
+        spec:
+          containers:
+            - name: nginx
+              image: nginx:alpine
+              ports:
+                - containerPort: 80
+            - name: sidecar
+              image: alpine
+              command: ['/bin/sh', '-c', 'while true; do echo "sidecar is alive at $(date)"; sleep 10; done']
+    EO_MANIFEST
+
+    kubectl expose deployment nginx --port="$port" --target-port=80 --type=ClusterIP
+    kubectl wait --for=condition=available --timeout=60s deployment/nginx
+
+    echo "Bridging app http://localhost:$port"
+    kubectl port-forward svc/nginx "$port:$port"
+
+# deploy a workload that crash-loops on purpose
+[group('lab')]
+broken: _ensure-cluster-is-ready
+    #!/usr/bin/env -S bash -Eeuo pipefail
+    # NOTE: practice debugging: the pod exits immediately, so it lands in CrashLoopBackOff
+
+    kubectl apply -f - <<'BROKEN'
+    apiVersion: v1
+    kind: Namespace
+    metadata:
+      name: lab
+    ---
+    apiVersion: apps/v1
+    kind: Deployment
+    metadata:
+      name: broken
+      namespace: lab
+    spec:
+      replicas: 1
+      selector:
+        matchLabels:
+          app: broken
+      template:
+        metadata:
+          labels:
+            app: broken
+        spec:
+          containers:
+            - name: broken
+              image: busybox:1.36
+              command: ['sh', '-c', 'echo "about to crash"; sleep 1; exit 1']
+    BROKEN
+
+    kubectl -n lab delete pods -l app=broken --ignore-not-found >/dev/null 2>&1 || true
+    sleep 6
+    kubectl -n lab get pods -l app=broken
+    echo
+    echo "Now run: kube why broken"
+
+# scale a deployment and show where pods land
+[group('lab')]
+scale app='demo' replicas='3' ns='lab': _ensure-cluster-is-ready
+    #!/usr/bin/env -S bash -Eeuo pipefail
+    # NOTE: scaling changes the ReplicaSet count; the scheduler places the new pods
+
+    kubectl -n "$ns" scale "deployment/$app" --replicas="$replicas"
+    kubectl -n "$ns" get pods -l "app=$app" -o wide
+
+# watch a deployment finish a rollout
+[group('lab')]
+rollout-status app='demo' ns='lab': _ensure-cluster-is-ready
+    #!/usr/bin/env -S bash -Eeuo pipefail
+    # NOTE: block until the new ReplicaSet is fully rolled out and old pods are gone
+
+    kubectl -n "$ns" rollout status "deployment/$app" --timeout=120s
+
+# show the revision history of a deployment
+[group('lab')]
+rollout-history app='demo' ns='lab': _ensure-cluster-is-ready
+    #!/usr/bin/env -S bash -Eeuo pipefail
+    # NOTE: each image or template change adds a revision that can be rolled back
+
+    kubectl -n "$ns" rollout history "deployment/$app"
+
+# roll back a deployment to its previous revision
+[group('lab')]
+rollout-undo app='demo' ns='lab': _ensure-cluster-is-ready
+    #!/usr/bin/env -S bash -Eeuo pipefail
+    # NOTE: this is the production safety net for a bad deploy
+
+    kubectl -n "$ns" rollout undo "deployment/$app"
+    kubectl -n "$ns" rollout status "deployment/$app" --timeout=120s
+
+# change a deployment image and watch the rolling update
+[group('lab')]
+rollout-image image app='demo' ns='lab': _ensure-cluster-is-ready
+    #!/usr/bin/env -S bash -Eeuo pipefail
+    # NOTE: default rolling strategy brings new pods up before taking old ones down
+
+    kubectl -n "$ns" set image "deployment/$app" "*=$image"
+    kubectl -n "$ns" rollout status "deployment/$app" --timeout=120s
+
+# remove all lab and demo resources
+[group('lab')]
+@wipe: _ensure-cluster-is-ready
+    # NOTE: one command to reset everything the learning recipes create
+    kubectl delete namespace lab rbac-demo secure-demo quota-demo --ignore-not-found
+    kubectl delete deployment nginx --ignore-not-found
+    kubectl delete service nginx --ignore-not-found
+
+# show ConfigMap and Secret injection (env vars vs mounted files)
+[group('lab-security')]
+config: _ensure-cluster-is-ready
+    #!/usr/bin/env -S bash -Eeuo pipefail
+    # NOTE: env values are fixed at container start, while a mounted ConfigMap updates in place; this is a common
+    # production gotcha
+
+    kubectl apply -f - <<'CONFIG'
+    apiVersion: v1
+    kind: Namespace
+    metadata:
+      name: lab
+    ---
+    apiVersion: v1
+    kind: ConfigMap
+    metadata:
+      name: demo-config
+      namespace: lab
+    data:
+      message: "hello from the configmap"
+    ---
+    apiVersion: v1
+    kind: Secret
+    metadata:
+      name: demo-secret
+      namespace: lab
+    stringData:
+      password: "s3cr3t"
+    ---
+    apiVersion: apps/v1
+    kind: Deployment
+    metadata:
+      name: config-demo
+      namespace: lab
+    spec:
+      replicas: 1
+      selector:
+        matchLabels:
+          app: config-demo
+      template:
+        metadata:
+          labels:
+            app: config-demo
+        spec:
+          containers:
+            - name: app
+              image: busybox:1.36
+              command:
+                - sh
+                - -c
+                - 'while true; do echo "env: MESSAGE=$MESSAGE PASSWORD=$PASSWORD"; echo "file: $(cat /etc/demo/message)"; sleep 10; done'
+              env:
+                - name: MESSAGE
+                  valueFrom:
+                    configMapKeyRef:
+                      name: demo-config
+                      key: message
+                - name: PASSWORD
+                  valueFrom:
+                    secretKeyRef:
+                      name: demo-secret
+                      key: password
+              volumeMounts:
+                - name: demo-config
+                  mountPath: /etc/demo
+          volumes:
+            - name: demo-config
+              configMap:
+                name: demo-config
+    CONFIG
+
+    kubectl -n lab rollout status deployment/config-demo --timeout=120s
+    echo
+    kubectl -n lab logs deployment/config-demo --tail=4
+    echo
+    echo "Edit the ConfigMap and watch the file change while env stays:"
+    echo "  kubectl -n lab edit configmap demo-config"
+    echo "  kubectl -n lab logs -f deployment/config-demo"
+
+# create a ServiceAccount, Role and RoleBinding, then test them
+[group('lab-security')]
+rbac: _ensure-cluster-is-ready
+    #!/usr/bin/env -S bash -Eeuo pipefail
+    # NOTE: least privilege lives here: an identity, a permission set, and a binding
+
+    kubectl create namespace rbac-demo --dry-run=client -o yaml | kubectl apply -f -
+    kubectl -n rbac-demo create serviceaccount demo-sa --dry-run=client -o yaml | kubectl apply -f -
+    kubectl -n rbac-demo create role pod-reader --verb=get,list --resource=pods --dry-run=client -o yaml | kubectl apply -f -
+    kubectl -n rbac-demo create rolebinding demo-sa-pod-reader --role=pod-reader --serviceaccount=rbac-demo:demo-sa --dry-run=client -o yaml | kubectl apply -f -
+    echo
+    echo "allowed (expect yes):"
+    kubectl auth can-i list pods -n rbac-demo --as=system:serviceaccount:rbac-demo:demo-sa
+    echo "denied (expect no):"
+    kubectl auth can-i delete pods -n rbac-demo --as=system:serviceaccount:rbac-demo:demo-sa || true
+    echo
+    echo "Inspect with: kubectl -n rbac-demo get sa,role,rolebinding"
+    echo "Clean up with: kubectl delete namespace rbac-demo"
+
+# see Pod Security Standards reject a non-compliant pod
+[group('lab-security')]
+secure: _ensure-cluster-is-ready
+    #!/usr/bin/env -S bash -Eeuo pipefail
+    # NOTE: Pod Security Admission is built into kubernetes 1.25+, no extra install
+
+    kubectl create namespace secure-demo --dry-run=client -o yaml | kubectl apply -f -
+    kubectl label namespace secure-demo pod-security.kubernetes.io/enforce=restricted --overwrite
+    kubectl -n secure-demo delete pod insecure --ignore-not-found >/dev/null 2>&1 || true
+    echo
+    echo "Deploying an insecure pod (expected to be rejected):"
+    kubectl -n secure-demo run insecure --image=nginx:alpine || true
+    echo
+    echo "Inspect labels with: kubectl get ns secure-demo --show-labels"
+    echo "Clean up with: kubectl delete namespace secure-demo"
+
+# see ResourceQuota and LimitRange enforcement
+[group('lab-security')]
+quota: _ensure-cluster-is-ready
+    #!/usr/bin/env -S bash -Eeuo pipefail
+    # NOTE: quotas cap the namespace total, limits give containers sane defaults
+
+    kubectl create namespace quota-demo --dry-run=client -o yaml | kubectl apply -f -
+    kubectl -n quota-demo apply -f - <<'QUOTA'
+    apiVersion: v1
+    kind: ResourceQuota
+    metadata:
+      name: demo-quota
+    spec:
+      hard:
+        pods: "2"
+        requests.cpu: "500m"
+        requests.memory: 256Mi
+        limits.cpu: "1"
+        limits.memory: 512Mi
+    ---
+    apiVersion: v1
+    kind: LimitRange
+    metadata:
+      name: demo-limits
+    spec:
+      limits:
+        - type: Container
+          default:
+            cpu: 100m
+            memory: 128Mi
+          defaultRequest:
+            cpu: 50m
+            memory: 64Mi
+    QUOTA
+
+    kubectl -n quota-demo describe quota demo-quota
+    kubectl -n quota-demo delete pod too-big --ignore-not-found >/dev/null 2>&1 || true
+    echo
+    echo "Trying to exceed the quota (expected to be rejected):"
+    kubectl -n quota-demo apply -f - <<'POD' || true
+    apiVersion: v1
+    kind: Pod
+    metadata:
+      name: too-big
+    spec:
+      containers:
+        - name: app
+          image: nginx:alpine
+          resources:
+            requests:
+              cpu: "600m"
+              memory: 128Mi
+            limits:
+              cpu: "800m"
+              memory: 256Mi
+    POD
+    echo
+    echo "Clean up with: kubectl delete namespace quota-demo"
+
+# create a CPU-based HorizontalPodAutoscaler
+[group('autoscale')]
+hpa app='demo' min='1' max='5' cpu='50' ns='lab': _ensure-cluster-is-ready
+    #!/usr/bin/env -S bash -Eeuo pipefail
+    # NOTE: HPA compares usage against container requests, so requests must be set
+
+    kubectl -n "$ns" delete hpa "$app" --ignore-not-found >/dev/null 2>&1 || true
+    kubectl -n "$ns" autoscale "deployment/$app" --min="$min" --max="$max" --cpu="${cpu}%"
+    sleep 2
+    kubectl -n "$ns" get hpa "$app"
+    echo
+    echo "Generate load in another terminal with: kube load $app"
+
+# generate load against a service
+[group('autoscale')]
+load app='demo' ns='lab': _ensure-cluster-is-ready
+    #!/usr/bin/env -S bash -Eeuo pipefail
+    # NOTE: run this in a second terminal next to `kubectl get hpa -w` to see scaling
+
+    exec kubectl -n "$ns" run load --image=busybox:1.36 --restart=Never --rm -it -- \
+        sh -c "while true; do wget -q -O- http://$app >/dev/null; done"
+
+# explain how to create a multi-node cluster
+[group('nodes')]
+agents n='1':
+    #!/usr/bin/env -S bash -Eeuo pipefail
+    # NOTE: k3d cannot safely add an agent to a running rootless cluster; the server kubelet can assume the agent
+    # identity and the node goes NotReady.
+
+    echo "Agents must be created together with the cluster under rootless podman." >&2
+    echo "Recreate it with:" >&2
+    echo "  kube down && kube up {{ n }}" >&2
+
+# mark a node unschedulable
+[group('nodes')]
+cordon node: _ensure-cluster-is-ready
+    # NOTE: new pods stop landing on the node, existing pods keep running
+
+    kubectl cordon "{{ node }}"
+    kubectl get nodes
+
+# evict workloads from a node for maintenance
+[group('nodes')]
+drain node: _ensure-cluster-is-ready
+    #!/usr/bin/env -S bash -Eeuo pipefail
+    # NOTE: this is how you take a real node out for upgrades; pods reschedule elsewhere
+
+    kubectl drain "{{ node }}" --ignore-daemonsets --delete-emptydir-data --force --timeout=120s
+    kubectl get nodes
+
+# allow scheduling on a node again
+[group('nodes')]
+uncordon node: _ensure-cluster-is-ready
+    # NOTE: reverse `cordon` after maintenance
+
+    kubectl uncordon "{{ node }}"
+    kubectl get nodes
+
+# run a StatefulSet with persistent storage
+[group('lab-data')]
+stateful: _ensure-cluster-is-ready
+    #!/usr/bin/env -S bash -Eeuo pipefail
+    # NOTE: StatefulSets keep stable names and per-pod PVCs; local-path backs the PVC here
+
+    kubectl apply -f - <<'STATEFUL'
+    apiVersion: v1
+    kind: Namespace
+    metadata:
+      name: lab
+    ---
+    apiVersion: v1
+    kind: Service
+    metadata:
+      name: redis
+      namespace: lab
+    spec:
+      clusterIP: None
+      selector:
+        app: redis
+      ports:
+        - name: redis
+          port: 6379
+    ---
+    apiVersion: apps/v1
+    kind: StatefulSet
+    metadata:
+      name: redis
+      namespace: lab
+    spec:
+      serviceName: redis
+      replicas: 1
+      selector:
+        matchLabels:
+          app: redis
+      template:
+        metadata:
+          labels:
+            app: redis
+        spec:
+          containers:
+            - name: redis
+              image: redis:alpine
+              ports:
+                - name: redis
+                  containerPort: 6379
+              volumeMounts:
+                - name: data
+                  mountPath: /data
+      volumeClaimTemplates:
+        - metadata:
+            name: data
+          spec:
+            storageClassName: local-path
+            accessModes: [ReadWriteOnce]
+            resources:
+              requests:
+                storage: 128Mi
+    STATEFUL
+
+    kubectl -n lab rollout status statefulset/redis --timeout=120s
+    kubectl -n lab get statefulset,pods,pvc
+    echo
+    echo "Delete the pod to see it come back with the same name and PVC:"
+    echo "  kubectl -n lab delete pod redis-0"
+
+# run a one-off Job
+[group('lab-data')]
+job: _ensure-cluster-is-ready
+    #!/usr/bin/env -S bash -Eeuo pipefail
+    # NOTE: Jobs run to completion and retry on failure; use them for one-off work
+
+    kubectl -n lab delete job demo-job --ignore-not-found >/dev/null 2>&1 || true
+    kubectl apply -f - <<'JOB'
+    apiVersion: v1
+    kind: Namespace
+    metadata:
+      name: lab
+    ---
+    apiVersion: batch/v1
+    kind: Job
+    metadata:
+      name: demo-job
+      namespace: lab
+    spec:
+      backoffLimit: 2
+      template:
+        spec:
+          restartPolicy: Never
+          containers:
+            - name: task
+              image: busybox:1.36
+              command: ['sh', '-c', 'echo "processing item $ITEM"; sleep 2; echo done']
+              env:
+                - name: ITEM
+                  value: "42"
+    JOB
+
+    kubectl -n lab wait --for=condition=complete job/demo-job --timeout=120s
+    kubectl -n lab logs job/demo-job
+    kubectl -n lab get job demo-job
+
+# run a CronJob (one run per minute)
+[group('lab-data')]
+cron: _ensure-cluster-is-ready
+    #!/usr/bin/env -S bash -Eeuo pipefail
+    # NOTE: CronJobs create Jobs on a schedule; useful for periodic maintenance tasks
+
+    kubectl apply -f - <<'CRON'
+    apiVersion: v1
+    kind: Namespace
+    metadata:
+      name: lab
+    ---
+    apiVersion: batch/v1
+    kind: CronJob
+    metadata:
+      name: demo-cron
+      namespace: lab
+    spec:
+      schedule: "* * * * *"
+      jobTemplate:
+        spec:
+          template:
+            spec:
+              restartPolicy: OnFailure
+              containers:
+                - name: task
+                  image: busybox:1.36
+                  command: ['sh', '-c', 'echo "cron run at $(date -u)"']
+    CRON
+
+    kubectl -n lab get cronjob demo-cron
+    echo >&2
+    echo "A Job will appear every minute; watch with:" >&2
+    echo "  kubectl -n lab get jobs -w" >&2
+
+# push a local image to the k3d registry
+[group('images')]
+push image:
+    #!/usr/bin/env -S bash -Eeuo pipefail
+    # NOTE: `image` is a local podman ref such as app:latest; the cluster pulls it from k3d-local-registry:5000, the
+    # host pushes to localhost:5000. The k3d registry is plain HTTP and unauthenticated, so use an empty authfile and
+    # skip TLS: this also bypasses the host's credential helpers.
+
+    local_ref="localhost:5000/$image"
+    in_cluster_ref="k3d-local-registry:5000/$image"
+
+    authfile=$(mktemp)
+    trap 'rm -f "$authfile"' EXIT
+    printf '{"auths":{}}\n' >"$authfile"
+
+    podman tag "$image" "$local_ref"
+    podman push --authfile "$authfile" --tls-verify=false "$local_ref"
+    echo >&2
+    echo "Use this image in manifests: $in_cluster_ref" >&2
+
+# show the API schema for a kind (or kind.field)
+[group('learn')]
+@explain kind_field: _ensure-cluster-is-ready
+    # NOTE: kubectl explain is the fastest way to learn fields without leaving the terminal
+    kubectl explain "$kind_field"
+
+# list available API resources and versions
+[group('learn')]
+@api: _ensure-cluster-is-ready
+    # NOTE: api-resources tells you what the cluster actually offers
+    kubectl api-resources
+    kubectl api-versions
+
+# switch or show the current namespace
+[group('utils')]
+ns name='':
+    #!/usr/bin/env -S bash -Eeuo pipefail
+    # NOTE: the namespace is stored in the k3d kubeconfig and survives `up` on a running cluster
+
+    if [[ -n "${name:-}" ]]; then
+        exec kubectl config set-context --current --namespace="$name"
+    fi
+
+    ns=$(kubectl config view --minify --output 'jsonpath={..namespace}')
+    echo "${ns:-default}"
+
+# forward a service port to localhost
+[group('utils')]
+@forward sport='8888' dport='80' svc='nginx': _ensure-cluster-is-ready
+    # NOTE: port-forward is for local debugging only; production uses a Service or Ingress
+    kubectl port-forward "svc/{{ svc }}" "{{ sport }}:{{ dport }}"
