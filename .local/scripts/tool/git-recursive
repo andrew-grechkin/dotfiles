@@ -1,0 +1,121 @@
+#!/usr/bin/env -S just --one --justfile
+
+# https://just.systems/man/en/
+
+import "~/.local/lib/just/common"
+
+set no-cd
+
+export this := justfile()
+
+[private]
+@default:
+    "$this" --list
+
+# garbage-collect a single repo, or recurse into dir looking for repos
+[positional-arguments]
+gc *argv:
+    #!/usr/bin/env -S bash -Eeuo pipefail
+    "$this" _repos \
+        | xargs -0r -P0 -I{} spew "$this" gc-in {} "$@"
+
+# garbage-collect a single repo, or recurse into dir looking for repos
+[positional-arguments]
+gc-in dir *argv:
+    #!/usr/bin/env -S bash -Eeuo pipefail
+    exec 2>&1
+    repo=$("$this" _resolve-repo "$1") || exit 0
+    full='0'
+    for arg in "${@:2}"; do
+        [[ "$arg" == '-f' || "$arg" == '--full' ]] && full='1'
+    done
+
+    umask "$(umask -S),g+rwx,o+rx"
+    if [[ "$full" == '1' ]]; then
+        git_dir=$(git -C "$repo" rev-parse --absolute-git-dir)
+        pack_count=$(fd -0 -e pack . "$git_dir/objects/pack" 2>/dev/null | grep -zc . || true)
+        loose_count=$(fd -0 -tf -d2 '^[0-9a-f]{2}/[0-9a-f]{38}$' "$git_dir/objects" 2>/dev/null | grep -zc . || true)
+
+        if [[ "${pack_count:-0}" -le 1 ]] && [[ "${loose_count:-0}" -eq 0 ]]; then
+            echo "{{style('warning')}}Skip (already fully packed) $repo{{NORMAL}}"
+            exit 0
+        fi
+
+        echo "{{style('warning')}}Gc (full=$full) $repo{{NORMAL}}"
+        cd "$repo" \
+            && nice git reflog expire --all --expire=now --expire-unreachable=now \
+            && nice git -c gc.writeCommitGraph=true gc --prune=now
+    else
+        echo "{{style('warning')}}Gc (full=$full) $repo{{NORMAL}}"
+        cd "$repo" \
+            && nice git -c gc.writeCommitGraph=false gc --prune=now --keep-largest-pack
+    fi
+
+# fetch, prune and bleach a single repo, or recurse into dir looking for repos
+[positional-arguments]
+fetch dir='.':
+    #!/usr/bin/env -S bash -Eeuo pipefail
+    if [[ "$dir" =~ \.git/?$ ]]; then
+        exec 2>&1
+        repo=$("$this" _resolve-repo "$dir") || exit 0
+
+        echo "{{style('warning')}}Fetching $repo{{NORMAL}}"
+        umask "$(umask -S),g+rwx,o+rx"
+        cd "$repo" \
+            && nice git -c safe.directory="$repo" -c color.ui=always fetch --all --force --prune --prune-tags \
+            && nice git -c safe.directory="$repo" -c color.ui=never  remove-gone
+    else
+        "$this" _repos \
+            | xargs -0rn1 "$this" fetch
+    fi
+
+# fetch, bleach and pull a single repo, or recurse into dir looking for repos
+[positional-arguments]
+pull dir='.':
+    #!/usr/bin/env -S bash -Eeuo pipefail
+    if [[ "$1" =~ \.git/?$ ]]; then
+        exec 2>&1
+        repo=$("$this" _resolve-repo "$dir") || exit 0
+
+        echo "{{style('warning')}}Pulling $repo{{NORMAL}}"
+
+        umask "$(umask -S),g+rwx,o+rx"
+        cd "$repo" \
+            && nice git -c safe.directory="$repo" -c color.ui=always fetch --all --force \
+            && nice git -c safe.directory="$repo" -c color.ui=never  remove-gone \
+            && nice git -c safe.directory="$repo" -c color.ui=always pull
+    else
+        "$this" _repos \
+            | xargs -0rn1 "$this" pull
+    fi
+
+[private, positional-arguments, no-exit-message]
+_resolve-repo path:
+    #!/usr/bin/env -S bash -Eeuo pipefail
+    if [[ "$1" =~ /\.git/?$ ]]; then
+        realpath -- "$(dirname "$1")"
+    elif [[ -d "$1" ]]; then
+        realpath -- "$1"
+    elif head -n1 -- "$1" 2>/dev/null | grep -q '^gitdir'; then
+        realpath -- "$1"
+    else
+        exit 1
+    fi
+
+# emit canonical, deduplicated, null-delimited repo paths found under dir
+[private, positional-arguments, no-exit-message]
+_repos:
+    #!/usr/bin/env -S bash -Eeuo pipefail
+    dir=$(realpath -- .)
+
+    {
+        fd -0uL -E 'bazel-*' -E '/dist/' --prune -td -tf '\A\.git\z' "$dir"
+        fd -0uL -E 'bazel-*' -E '/dist/' --prune -td     '\.git\z'   "$dir"
+    } \
+        | xargs -0r realpath -z -- \
+        | sort -zu \
+    | if [[ -t 1 ]]; then
+        tr '\0' '\n'
+    else
+        cat
+    fi

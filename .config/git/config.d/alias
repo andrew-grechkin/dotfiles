@@ -49,8 +49,8 @@
     pall         = !"git-push-all"
     pub          = !"git push -u origin \"$(git bname)\" -o merge_request.create -o merge_request.remove_source_branch"
     puba         = !"git push -u origin \"$(git bname)\" -o merge_request.create -o merge_request.remove_source_branch -o merge_request.merge_when_pipeline_succeeds"
-    rf           = !"git-recursive-fetch"
-    rp           = !"git-recursive-pull"
+    rf           = !"git-recursive fetch"
+    rp           = !"git-recursive pull"
     s            = !"fzf-git-search"
     sf           = !"fzf-git-search-file"
     sh           =                            show --color=always --ignore-space-change --stat --dd --minimal --patch
